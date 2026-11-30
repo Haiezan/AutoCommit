@@ -1,0 +1,3 @@
+c24f43b3ca31ed74db5f6dc66b8c153d64270483a76fab5b3b81ee6e5662a16e  AutoCommit-VS2019-1.1.0.vsix
+c33034faad6d0dc44abeb8ba61788aa693a3b91de252b4d95bf301122054775f  AutoCommit-VS2022-1.1.0.vsix
+7ea1de9a17b5f078925bbba486acbf7b67a56629c32023fbdfa72315f0a136b0  AutoCommit-VSCode-1.1.0.vsix

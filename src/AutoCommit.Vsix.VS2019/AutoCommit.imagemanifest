@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ImageManifest xmlns="http://schemas.microsoft.com/VisualStudio/ImageManifestSchema/2014">
+  <Symbols>
+    <String Name="Resources" Value="/AutoCommit.Vsix.VS2019;Component/Resources" />
+    <Guid Name="BrandImages" Value="{5e2eb813-5724-45db-ab04-7cc76137b773}" />
+    <ID Name="ProductIcon" Value="1" />
+  </Symbols>
+  <Images>
+    <Image Guid="$(BrandImages)" ID="$(ProductIcon)">
+      <Source Uri="$(Resources)/command-light.png" Background="Light"><Size Value="32" /></Source>
+      <Source Uri="$(Resources)/command-dark.png" Background="Dark"><Size Value="32" /></Source>
+      <Source Uri="$(Resources)/command-light.png" Background="HighContrastLight"><Size Value="32" /></Source>
+      <Source Uri="$(Resources)/command-dark.png" Background="HighContrastDark"><Size Value="32" /></Source>
+    </Image>
+  </Images>
+</ImageManifest>

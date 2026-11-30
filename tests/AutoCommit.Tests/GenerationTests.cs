@@ -439,6 +439,84 @@ public class GenerationTests
             Directory.Delete(full, true);
         }
     }
+    [Theory]
+    [InlineData("true")]
+    [InlineData("false")]
+    public async Task FilePreviewsUseTheStagedPatchForEachGitPath(string quotePath)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "AutoCommit-test-" + Guid.NewGuid());
+        Directory.CreateDirectory(root);
+        try {
+            Git(root, "init");
+            Git(root, "config core.quotePath " + quotePath);
+            Git(root, "config diff.renames true");
+            await File.WriteAllTextAsync(Path.Combine(root, "old.txt"), "content to rename\n");
+            Git(root, "add .");
+            Git(root, "-c user.name=Test -c user.email=test@example.invalid -c commit.gpgsign=false -c core.hooksPath=.git/nohooks commit -m initial");
+            File.Move(Path.Combine(root, "old.txt"), Path.Combine(root, "重命名.txt"));
+            Directory.CreateDirectory(Path.Combine(root, "folder b"));
+            var file = Path.Combine(root, "folder b", "带 空格.txt");
+            await File.WriteAllTextAsync(file, "staged-marker\ndiff --git a/fake b/fake\n");
+            await File.WriteAllBytesAsync(Path.Combine(root, "binary.dat"), new byte[] { 0, 1, 2 });
+            Git(root, "add --all");
+            await File.WriteAllTextAsync(file, "unstaged-marker\n");
+            var snapshot = await new GitChangeProvider().ReadAsync(root, default);
+            var previews = FileDiffPreview.FromSnapshot(snapshot).ToDictionary(p => p.Path, p => p.Text);
+            Assert.Equal(3, previews.Count);
+            Assert.Contains("rename from old.txt", previews["重命名.txt"]);
+            Assert.Contains("Binary files", previews["binary.dat"]);
+            Assert.Contains("+diff --git a/fake b/fake", previews["folder b/带 空格.txt"]);
+            Assert.Contains("+staged-marker", previews["folder b/带 空格.txt"]);
+            Assert.DoesNotContain("unstaged-marker", previews["folder b/带 空格.txt"]);
+            Assert.DoesNotContain("rename from", previews["folder b/带 空格.txt"]);
+            Assert.DoesNotContain("staged-marker", previews["binary.dat"]);
+        } finally {
+            foreach (var f in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)) File.SetAttributes(f, FileAttributes.Normal);
+            Directory.Delete(root, true);
+        }
+    }
+
+    [Fact]
+    public void FilePreviewsKeepClippedAndMissingPatchesDistinct()
+    {
+        var files = new[] { new ChangeFile("one"), new ChangeFile("two"), new ChangeFile("three") };
+        var diff = "diff --git a/one b/one\n-old\ndiff --git a/one b/one\n+new\ndiff --git a/two b/two\n+clipped";
+        var snapshot = new ChangeSnapshot("repo", diff, files: files, diffIsPartial: true);
+        var previews = FileDiffPreview.FromSnapshot(snapshot);
+        Assert.Equal("diff --git a/one b/one\n-old\ndiff --git a/one b/one\n+new\n", previews[0].Text);
+        Assert.Contains("+clipped", previews[1].Text);
+        Assert.Contains("截断", previews[1].Text);
+        Assert.Contains("未包含", previews[2].Text);
+    }
+
+    [Fact]
+    public void ExpandedSubmodulePatchStaysWithTheGitlink()
+    {
+        var files = new[] { new ChangeFile("module dir"), new ChangeFile("other") };
+        var module = "Submodule module dir ab12345..cd67890:\ndiff --git a/module dir/a b/module dir/a\n+inside\n" +
+            "diff --git a/module dir/old b/module dir/other\nsimilarity index 100%\nrename from old\nrename to other\n";
+        var other = "diff --git a/other b/other\n+outside\n";
+        var previews = FileDiffPreview.FromSnapshot(new ChangeSnapshot("repo", module + other, files: files));
+        Assert.Equal(module, previews[0].Text);
+        Assert.Equal(other, previews[1].Text);
+    }
+
+    [Fact]
+    public void TfvcFilePreviewsUseIndividualChangeRecordsIncludingMetadataOnlyItems()
+    {
+        var files = new[] { new ChangeFile("$/A/name.cs"), new ChangeFile("$/B/name.cs") };
+        var changes = new[] {
+            new TfvcFileChange("文件：$/A/name.cs", "--- old\n+++ new\n", new[] { "@@ -1 +1 @@\n-old\n+new\n" }, true),
+            new TfvcFileChange("文件：$/B/name.cs；仅编码变化")
+        };
+        var previews = FileDiffPreview.FromSnapshot(new ChangeSnapshot("repo", "", files: files, tfvcChanges: changes));
+        Assert.Equal(files.Select(f => f.Path), previews.Select(p => p.Path));
+        Assert.Contains("部分差异", previews[0].Text);
+        Assert.Contains("+new", previews[0].Text);
+        Assert.Contains("仅编码变化", previews[1].Text);
+        Assert.DoesNotContain("+new", previews[1].Text);
+    }
+
     private static string Git(string root, string args)
     {
         using var p = Process.Start(new ProcessStartInfo("git", args) { WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = System.Text.Encoding.UTF8 })!;

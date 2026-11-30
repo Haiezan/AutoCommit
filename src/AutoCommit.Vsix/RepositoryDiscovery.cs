@@ -8,11 +8,11 @@ namespace AutoCommit.Vsix;
 
 internal static class RepositoryDiscovery
 {
-    public static string FindCurrent()
+    public static string? FindCurrent()
     {
         ThreadHelper.ThrowIfNotOnUIThread();
         var dte = ServiceProvider.GlobalProvider.GetService(typeof(DTE)) as DTE;
-        if (dte == null) throw new InvalidOperationException("无法获取当前 Visual Studio 项目，请手工选择仓库。");
+        if (dte == null) return null;
         var paths = new List<string>();
         if (dte.ActiveSolutionProjects is Array projects)
             foreach (var item in projects)
@@ -29,7 +29,7 @@ internal static class RepositoryDiscovery
         var candidate = paths.Count == 1 ? paths[0] : dte.Solution?.FullName;
         if (string.IsNullOrEmpty(candidate)) candidate = dte.ActiveDocument?.FullName;
         if (!string.IsNullOrEmpty(candidate)) return Path.GetDirectoryName(candidate)!;
-        throw new InvalidOperationException("请打开项目或手工指定 Git / TFVC 工作区目录。");
+        return null;
     }
 
     private static string? FindRoot(string? path)

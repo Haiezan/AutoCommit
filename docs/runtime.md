@@ -1,6 +1,6 @@
 # AutoCommit 运行逻辑
 
-本文描述 v1.0.0 的生成和签入流程。安装入口、构建和发布命令见[项目 README](../README.md)。
+本文描述 v1.1.0 的生成和签入流程。安装入口、构建和发布命令见[项目 README](../README.md)。
 
 ## 总体流程
 
@@ -46,7 +46,7 @@ Visual Studio 在找不到 Git 根目录时尝试 TFVC。先在 Team Explorer �
 
 插件按包含清单查询具体的挂起项，下载工作区基线，并读取需要比较的本地文件。对于 TFVC 文本，插件识别 Unicode 字节序标记，无标记时按 TFVC 记录的代码页读取。挂起编码变更时使用基线版本和本地版本各自的代码页。文本按行生成统一 diff，新增、删除、重命名和目录操作保留对应的文件信息。对于二进制、无法按支持编码解码的内容、超过 1 MiB 的单个文件版本或超过差异计算规模的文本，使用路径、操作和可取得的大小等信息参与汇总。仍使用变更身份和完整文件内容的哈希来检查快照。
 
-例如，选 `Source/StructGraph` 时，只读取该目录内的包含项。若要同时读取 `StructGraph` 和 `FeaCalc`，手工选择已映射的共同上级目录 `Source`，再点「读取变更」。放在「排除的更改」里的文件不会进入读取或签入清单。
+例如，若包含项同时分布在 `Source/StructGraph` 和 `Source/FeaCalc`，自动识别可将范围扩大到已映射的共同上级目录 `Source`，并显示实际采用的范围。若只处理前者，在「切换范围」中手工选择 `Source/StructGraph`。放在「排除的更改」里的文件不会进入读取或签入清单。
 
 从插件签入前，用户需确认文件清单和说明。插件复查快照及包含项，使用 TFVC SDK 检查冲突、必填说明和团队策略，然后用已验证的变更列表调用服务器签入。需要补充团队策略要求或走门控签入流程时，可把说明复制到 Team Explorer 处理。
 
@@ -104,6 +104,8 @@ VS Code 在「输出」面板的 AutoCommit 日志通道记录运行信息。Vis
 - 缩小批次后仍超时、合并或最终请求超时、服务返回错误，或预算装不下必要内容时，已有事实会进入标有「部分摘要」的候选稿，并列出覆盖尚待确认的文件。没有已提取事实时按清单生成本地摘要。替换已有说明前会再次确认。模型配置校验错误会直接提示。
 - 生成前后的快照有变化、用户取消或拒绝替换时，保留原说明。Visual Studio 将草稿和对应的快照一起保存在工具窗口内存中，并支持撤销最近一次替换。
 - Visual Studio 提交前再次检查草稿与当前变更是否匹配。VS Code 回填后由用户使用原生 Git 操作，如果之后调整了暂存范围，应重新生成。
+- Visual Studio 成功提交或签入后清空草稿和撤销记录。识别仓库失败时保留原稿，并要求重新读取范围后再提交。
+- VS Code 按仓库管理生成任务。从首次读取暂存区开始即可取消，同一仓库一次只运行一个任务。等待用户确认替换时若快照发生变化，会保留原稿；「重新生成」从原仓库重新读取。
 
 ## 源码导航
 
@@ -114,4 +116,4 @@ VS Code 在「输出」面板的 AutoCommit 日志通道记录运行信息。Vis
 | Visual Studio 配置和生成 | [ProjectConfiguration.cs](../src/AutoCommit.Core/ProjectConfiguration.cs)、[Generation.cs](../src/AutoCommit.Core/Generation.cs)、[BatchSummarizer.cs](../src/AutoCommit.Core/BatchSummarizer.cs) |
 | VS Code 命令、Git 快照、模型和分批 | [extension.js](../src/AutoCommit.Vscode/extension.js)、[core.js](../src/AutoCommit.Vscode/lib/core.js)、[batch.js](../src/AutoCommit.Vscode/lib/batch.js) |
 
-v1.0.0 发布时，33 项 .NET 测试和 19 项 VS Code 测试通过。测试覆盖真实 Git 暂存差异、超过 32 MiB 的差异捕获、预算内分批和摘要合并、超时重试与缩小批次、模型失败兜底、取消，以及 VS Code 空暂存区确认和暂存状态变化处理。模型调用使用模拟响应；本次发布未完成编辑器 GUI、真实模型服务和 TFVC 服务器联调。发布说明见 [v1.0.0 发布记录](../releases/1.0.0/RELEASE_NOTES.md)。
+本版构建、自动化测试和编辑器抽验范围见 [v1.1.0 发布说明](../releases/1.1.0/RELEASE_NOTES.md)。

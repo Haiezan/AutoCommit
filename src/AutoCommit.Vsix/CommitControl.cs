@@ -9,6 +9,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Automation;
 using Microsoft.VisualStudio.Shell;
+using Microsoft.VisualStudio.Imaging;
 using AutoCommit.Core;
 
 namespace AutoCommit.Vsix;
@@ -24,7 +25,7 @@ internal sealed partial class CommitControl : UserControl
     private readonly PasswordBox key = new PasswordBox();
     private readonly TextBlock credentialStatus = new TextBlock { TextWrapping = TextWrapping.Wrap };
     private readonly WrapPanel credentialActions = new WrapPanel();
-    private bool editingKey, loadingKey, keyUnavailable;
+    private bool editingKey, loadingKey, keyUnavailable, hasCredentialOverride;
     private readonly Button saveProjectKey = new Button { Content = "保存项目专用 Key" };
     private readonly Button useShared = new Button { Content = "恢复使用共享 Key" };
     private readonly Button anonymous = new Button { Content = "此项目不发送 Key" };
@@ -53,19 +54,34 @@ internal sealed partial class CommitControl : UserControl
     private ChangeSnapshot? snapshot;
     private readonly CommitDraft draft = new CommitDraft();
     private readonly Button undo = new Button { Content = "撤销替换", IsEnabled = false };
-    private readonly TextBlock draftState = new TextBlock { Text = "待生成", FontWeight = FontWeights.SemiBold };
+    private readonly TextBlock draftState = new TextBlock { Text = "待生成", VerticalAlignment = VerticalAlignment.Center };
     private readonly TextBlock testUsage = new TextBlock { TextWrapping = TextWrapping.Wrap };
     private readonly TextBlock usageDetails = new TextBlock { TextWrapping = TextWrapping.Wrap };
     private readonly TextBlock validation = new TextBlock { TextWrapping = TextWrapping.Wrap };
     private readonly TextBlock configurationStatus = new TextBlock { TextWrapping = TextWrapping.Wrap };
-    private readonly TabItem compose = new TabItem { Header = "提交说明" };
-    private readonly TabItem settingsSection = new TabItem { Header = "设置" };
+    private readonly ToolPage compose = new ToolPage { Title = "提交说明" };
+    private readonly ToolPage settingsSection = new ToolPage { Title = "设置" };
     private readonly TextBlock sendHint = new TextBlock { TextWrapping = TextWrapping.Wrap };
+    private readonly Button copyError = new Button { Content = "复制错误详情", Visibility = Visibility.Collapsed };
+    private readonly Button recovery = new Button { Visibility = Visibility.Collapsed };
+    private readonly TextBlock lastFailure = new TextBlock { TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
+    private string errorDetails = "";
+    private Action? recover;
     private readonly Button configure = new Button { Content = "配置模型" };
     private readonly ComboBox credentialChoice = new ComboBox();
     private readonly Button saveShared = new Button { Content = "保存本机共享 Key" };
     private readonly TextBlock sharedHint = new TextBlock { Text = "更新共享 Key 会影响使用此服务地址共享凭据的项目。", TextWrapping = TextWrapping.Wrap };
     private readonly TextBlock attempt = new TextBlock { TextWrapping = TextWrapping.Wrap };
+    private readonly System.Windows.Threading.DispatcherTimer previewDelay = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(180) };
+    private readonly System.Windows.Threading.DispatcherTimer credentialDelay = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+    private int previewRevision;
+    private int renderedRevision = -1;
+    private bool settingsDirty;
+    private string ruleOrigin = "内置规范";
+    private readonly Expander inlineFiles = new Expander();
+    private readonly TextBlock inlineCount = ThemeLabel("");
+    private readonly TextBlock scopeNotice = new TextBlock { TextWrapping = TextWrapping.Wrap };
+    private readonly TextBox scopeOrigin = new TextBox { IsReadOnly = true, BorderThickness = new Thickness(0), TextWrapping = TextWrapping.Wrap };
     private string projectRoot = "";
     private string loadedModelJson = "";
     private int requestTimeoutSeconds = 240;
@@ -78,6 +94,7 @@ internal sealed partial class CommitControl : UserControl
     private bool settingsSaved;
     private string loadedRulePath = "";
     private string loadedRuleText = "";
+    private Action? cancelUserOperation;
     private CancellationTokenSource? cancellation;
     private readonly RepositoryProvider git = new RepositoryProvider();
     private static readonly HttpClient Client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = Timeout.InfiniteTimeSpan };
@@ -86,22 +103,30 @@ internal sealed partial class CommitControl : UserControl
     {
         SetResourceReference(BackgroundProperty, VsBrushes.WindowKey);
         SetResourceReference(ForegroundProperty, VsBrushes.WindowTextKey);
-        var shell = new DockPanel { Margin = new Thickness(12) };
+        previewDelay.Tick += async (s, e) => { previewDelay.Stop(); await RenderPreviewAsync(); };
+        diff.IsVisibleChanged += (s, e) => { if (diff.IsVisible) SchedulePreview(); };
+        credentialDelay.Tick += (s, e) => { credentialDelay.Stop(); if (!editingKey) LoadCredential(); };
+        UseLayoutRounding = true;
+        Resources.MergedDictionaries.Add(CreateResources());
+        SetResourceReference(FontFamilyProperty, "VsFont.EnvironmentFontFamily");
+        SetResourceReference(FontSizeProperty, "VsFont.EnvironmentFontSize");
+        var shell = new DockPanel { Margin = new Thickness(8) };
         Content = shell;
         var footer = new StackPanel { Margin = new Thickness(0, 8, 0, 0) };
         DockPanel.SetDock(footer, Dock.Bottom); shell.Children.Add(footer);
         footer.Children.Add(progress);
         footer.Children.Add(new ScrollViewer { Content = status, MaxHeight = 64, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
-        footer.Children.Add(cancel);
-        var tabs = new TabControl();
-        tabs.SetResourceReference(BackgroundProperty, VsBrushes.WindowKey);
-        tabs.SetResourceReference(ForegroundProperty, VsBrushes.WindowTextKey);
-        shell.Children.Add(tabs);
-        var details = new TabItem { Header = "查看变更" };
-        var diagnostics = new TabItem { Header = "运行详情" };
-        foreach (var tab in new[] { compose, details, settingsSection, diagnostics }) tabs.Items.Add(tab);
-        tabs.Items.Add(CreateAbout());
-        compose.IsSelected = true;
+        var feedbackActions = new WrapPanel();
+        feedbackActions.Children.Add(cancel);
+        feedbackActions.Children.Add(recovery);
+        SetToolIcon(copyError, KnownMonikers.Copy, "复制错误详情");
+        feedbackActions.Children.Add(copyError);
+        footer.Children.Add(feedbackActions);
+        AutomationProperties.SetName(status, "操作状态");
+        AutomationProperties.SetLiveSetting(status, AutomationLiveSetting.Polite);
+        recovery.Click += (s, e) => recover?.Invoke();
+        copyError.Click += async (s, e) => await CopyInfoAsync(errorDetails);
+        var menu = ConfigureNavigation(shell);
 
         var settingsPanel = new StackPanel { Margin = new Thickness(8) };
         Add(settingsPanel, "服务地址（Base URL）", endpoint);
@@ -109,9 +134,10 @@ internal sealed partial class CommitControl : UserControl
         settingsPanel.Children.Add(allowHttp);
         Add(settingsPanel, "模型名称", model);
         settingsPanel.Children.Add(credentialStatus);
+        settingsPanel.Children.Add(validation);
         var authentication = new StackPanel();
-        settingsPanel.Children.Add(new Expander { Header = "更改认证方式", Content = authentication });
-        foreach (var label in new[] { "本机共享 Key", "项目专用 Key", "恢复使用共享 Key", "此项目不发送 Key" })
+        settingsPanel.Children.Add(new Expander { Header = ThemeLabel("更改认证方式"), Content = authentication });
+        foreach (var label in new[] { "本机共享 Key", "项目专用 Key", "此项目不发送 Key" })
             credentialChoice.Items.Add(new ComboBoxItem { Content = label });
         Add(authentication, "认证方式", credentialChoice);
         AutomationProperties.SetName(key, "API Key");
@@ -119,13 +145,28 @@ internal sealed partial class CommitControl : UserControl
         authentication.Children.Add(sharedHint);
         foreach (var button in new[] { saveShared, saveProjectKey, useShared, anonymous }) credentialActions.Children.Add(button);
         authentication.Children.Add(credentialActions);
-        credentialChoice.SelectionChanged += (s, e) => UpdateCredentialActions();
+        credentialChoice.SelectionChanged += (s, e) => {
+            if (!loadingKey) {
+                if (editingKey && e.RemovedItems.Count != 0 &&
+                    !Confirm("切换认证方式？", "未保存的 Key 将被清除。", "切换方式", "保留输入")) {
+                    loadingKey = true;
+                    try { credentialChoice.SelectedItem = e.RemovedItems[0]; } finally { loadingKey = false; }
+                    return;
+                }
+                loadingKey = true;
+                try { key.Clear(); } finally { loadingKey = false; }
+                editingKey = false;
+                credentialStatus.Text = "选择完成。应用凭据操作后生效。";
+            }
+            UpdateCredentialActions();
+        };
         credentialChoice.SelectedIndex = 0;
         saveShared.Click += (s, e) => SaveCredential(KeyScope.Shared);
         saveProjectKey.Click += (s, e) => SaveCredential(KeyScope.Project);
         anonymous.Click += (s, e) => SaveCredential(KeyScope.Anonymous);
         useShared.Click += (s, e) => SaveCredential(null);
-        var openLog = new Button { Content = "打开日志目录" };
+        ConfigureActionCommands(menu);
+        var openLog = Link("打开日志目录");
         openLog.Click += (sender, args) => {
             try {
                 Directory.CreateDirectory(RunLog.DirectoryPath);
@@ -138,36 +179,56 @@ internal sealed partial class CommitControl : UserControl
         configActions.Children.Add(test); configActions.Children.Add(save); settingsPanel.Children.Add(configActions);
         settingsPanel.Children.Add(new TextBlock { Text = "测试连接仅发送固定测试文本，可能产生少量调用费用。", TextWrapping = TextWrapping.Wrap });
         settingsSection.Content = Scroll(settingsPanel);
-        settingsPanel.Children.Add(validation); settingsPanel.Children.Add(testUsage);
+        settingsPanel.Children.Add(testUsage);
         settingsPanel.Children.Add(new TextBlock { Text = "项目配置：.auto/model.json；规范：.auto/commit-rules.md。Key 仅在本机保存。Key 按服务地址选择。", TextWrapping = TextWrapping.Wrap });
 
         var editorPanel = new Grid { Margin = new Thickness(6) };
         editorPanel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         editorPanel.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         editorPanel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        compose.Content = editorPanel;
+        var composeScroll = Scroll(editorPanel);
+        compose.Content = composeScroll;
+        composeScroll.SizeChanged += (s, e) => {
+            editorPanel.MinHeight = Math.Max(0, composeScroll.ActualHeight - 14);
+            result.MaxHeight = Math.Max(96, editorPanel.MinHeight);
+        };
         var scope = new StackPanel();
         editorPanel.Children.Add(scope);
-        scope.Children.Add(summary);
-        var scopeActions = new StackPanel();
-        refresh.HorizontalAlignment = HorizontalAlignment.Left;
-        scopeActions.Children.Add(refresh);
+        scope.Children.Add(scopeNotice);
+        AutomationProperties.SetName(scopeOrigin, "当前生效范围，可复制");
+
+        var inlineList = Editor(100);
+        inlineList.IsReadOnly = true;
+        inlineList.SetBinding(TextBox.TextProperty, new System.Windows.Data.Binding("Text") {
+            Source = files, Mode = System.Windows.Data.BindingMode.OneWay
+        });
+        AutomationProperties.SetName(inlineList, "本次变更文件");
+        inlineFiles.Header = inlineCount;
+        BindExpandedContent(inlineList, inlineFiles);
+        var fullChanges = Link("完整变更 →");
+        fullChanges.Click += (s, e) => { Navigate(details); files.Focus(); };
+        scope.Children.Add(ActionRow(inlineFiles, new TextBlock(fullChanges)));
+        scope.Children.Add(inlineList);
         var switchPanel = new StackPanel();
+        switchPanel.Children.Add(scopeOrigin);
         switchPanel.Children.Add(detect);
         switchPanel.Children.Add(manual);
         directory.IsReadOnly = true;
         Add(switchPanel, "仓库或 TFVC 范围", directory);
-        var switchScope = new Expander { Header = "切换范围", Content = switchPanel };
-        scopeActions.Children.Add(switchScope);
-        scope.Children.Add(scopeActions);
+        var switchScope = new Expander { Header = ThemeLabel("切换范围"), Content = switchPanel };
+        scope.Children.Add(switchScope);
         manual.Checked += (s, e) => { directory.IsReadOnly = false; directory.Focus(); };
         manual.Unchecked += (s, e) => directory.IsReadOnly = true;
         var header = new WrapPanel();
+        header.Children.Add(new TextBlock { Text = "提交说明", FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 8, 0) });
         header.Children.Add(draftState);
-        header.Children.Add(undo);
-        scope.Children.Add(header);
+        SetToolIcon(undo, KnownMonikers.Undo, "撤销替换");
+        var draftHeader = ActionRow(header, undo);
+        draftHeader.Margin = new Thickness(0, 8, 0, 4);
+        scope.Children.Add(draftHeader);
 
         result.Height = double.NaN;
+        result.MinHeight = 96;
         Grid.SetRow(result, 1);
         editorPanel.Children.Add(result);
         var tools = new StackPanel();
@@ -176,11 +237,11 @@ internal sealed partial class CommitControl : UserControl
         tools.Children.Add(count);
         tools.Children.Add(sendHint);
         var actions = new WrapPanel();
-        foreach (var button in new[] { configure, generate, copy, commit }) actions.Children.Add(button);
+        foreach (var button in new[] { configure, generate, commit, copy }) actions.Children.Add(button);
         tools.Children.Add(actions);
         configure.Click += (s, e) => {
-            settingsSection.IsSelected = true;
-            settingsSection.UpdateLayout();
+            Navigate(settingsSection);
+            pageHost.UpdateLayout();
             FocusMissingSetting();
         };
 
@@ -191,9 +252,20 @@ internal sealed partial class CommitControl : UserControl
         files.FontFamily = diff.FontFamily = new System.Windows.Media.FontFamily("Consolas");
         ConfigureChangeViews(changes);
         ConfigureDiagnostics(diagnostics, openLog);
+        refresh.ToolTip = "重新读取当前范围 (Alt+R)";
         PreviewKeyDown += (s, e) => {
+            if (currentPage == compose && System.Windows.Input.Keyboard.Modifiers == System.Windows.Input.ModifierKeys.Alt) {
+                var action = e.SystemKey == System.Windows.Input.Key.G ? generate :
+                    e.SystemKey == System.Windows.Input.Key.R ? refresh : null;
+                if (action != null && action.IsVisible && action.IsEnabled) {
+                    if (action.Command is System.Windows.Input.RoutedCommand command) command.Execute(null, action.CommandTarget);
+                    else action.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    e.Handled = true;
+                    return;
+                }
+            }
             if (e.Key == System.Windows.Input.Key.Escape && cancel.IsEnabled && cancellation != null) {
-                cancellation.Cancel(); e.Handled = true;
+                cancelUserOperation?.Invoke(); e.Handled = true;
             }
         };
         foreach (var editor in new Control[] { directory, endpoint, model, key, rules, diff, files, result }) {
@@ -205,11 +277,14 @@ internal sealed partial class CommitControl : UserControl
         AutomationProperties.SetName(diff, "变更内容预览，只读");
         AutomationProperties.SetName(files, "变更文件清单，只读");
         AutomationProperties.SetName(rules, "Markdown 提交规范");
-        foreach (var button in new[] { refresh, generate, configure, copy, commit, detect, test, save, cancel, undo }) {
+        foreach (var button in new[] { generate, configure, commit, detect, test, save, cancel }) {
             button.Padding = new Thickness(12, 6, 12, 6); button.Margin = new Thickness(0, 3, 8, 3);
         }
         result.TextChanged += (s, e) => { if (!updatingResult) draft.Edit(result.Text); UpdateActions(); };
-        directory.TextChanged += (s, e) => { InvalidateViews(); openRules.IsEnabled = false; snapshot = null; projectRoot = ""; loadedModelJson = ""; LoadCredential(); diff.Clear(); files.Clear(); directory.ToolTip = directory.Text; summary.Text = "目录已变更，请重新读取；已有说明已保留。"; InvalidateModelState(); UpdateActions(); };
+        directory.TextChanged += (s, e) => {
+            directory.ToolTip = directory.Text;
+            ClearScope("目录已变更，请重新读取；已有说明已保留。");
+        };
         rules.TextChanged += (s, e) => {
             MarkViewOld(rules);
             UpdateRuleSource();
@@ -217,7 +292,17 @@ internal sealed partial class CommitControl : UserControl
             if (snapshot != null) { MarkViewOld(diff); UpdateDiffPreview(); }
             UpdateActions();
         };
-        endpoint.TextChanged += (s, e) => { if (!loadingSettings) LoadCredential(); InvalidateModelState(); };
+        endpoint.TextChanged += (s, e) => {
+            credentialDelay.Stop();
+            if (!loadingSettings) {
+                editingKey = false;
+                loadingKey = true;
+                try { key.Clear(); } finally { loadingKey = false; }
+                credentialStatus.Text = "正在核对当前服务地址的凭据…";
+                credentialDelay.Start();
+            }
+            InvalidateModelState();
+        };
         model.TextChanged += (s, e) => InvalidateModelState();
         key.PasswordChanged += (s, e) => {
             if (loadingKey) return;
@@ -231,13 +316,13 @@ internal sealed partial class CommitControl : UserControl
             if (draft.Edited && !Confirm("撤销替换？", "当前说明包含手动修改。撤销将恢复上一版说明，并替换当前修改。", "撤销替换")) return;
             draft.Undo(); ApplyDraft(); status.Text = "已恢复上一版说明。提交前会重新检查变更。";
         };
-        cancel.Click += (s, e) => cancellation?.Cancel();
+        cancel.Click += (s, e) => cancelUserOperation?.Invoke();
         test.Click += async (s, e) => await RunAsync("测试连接", async (token, run) => {
             modelStatus.Text = "正在验证模型连接…";
             testUsage.Text = "连接测试：正在等待服务端用量…";
             var response = await new CommitGenerator(Client).TestConnectionAsync(CurrentSettings(), RequestKey(), token);
             testUsage.Text = "连接测试成功 · " + response.Seconds.ToString("F1") + " 秒 · 输入 " + TokenValue(response.InputTokens) + " / 输出 " + TokenValue(response.OutputTokens) + " Token";
-            modelStatus.Text = "连接成功：当前地址、认证及模型可正常调用。可保存配置。";
+            status.Text = modelStatus.Text = "连接成功：当前地址、认证及模型可正常调用。可保存配置。";
         }, modelStatus, operationTimeout: false);
         save.Click += async (s, e) => await RunAsync("保存配置", (token, run) => {
             if (!ValidateSettings(forRequest: false)) throw new InvalidOperationException(validation.Text);
@@ -245,105 +330,24 @@ internal sealed partial class CommitControl : UserControl
                 !Confirm("创建项目配置？", "将在 " + ProjectConfiguration.Folder(projectRoot) + " 创建 model.json、commit-rules.md、.gitignore 和 README.md。API Key 仅保存在本机。", "保存项目配置")) {
                 status.Text = "已取消保存项目配置，未写入文件。"; return Task.CompletedTask;
             }
-            SaveConfiguration(CurrentSettings()); compose.IsSelected = true;
+            SaveConfiguration(CurrentSettings()); settingsDirty = false;
+            if (!editingKey) Navigate(compose);
             if (snapshot != null) { openRules.IsEnabled = File.Exists(loadedRulePath); UpdateRuleSource(); }
             settingsSaved = true; UpdateConfigurationStatus();
+            if (editingKey) credentialStatus.Text = "模型配置已保存，本次输入的 Key 尚未保存。";
             status.Text = string.IsNullOrEmpty(projectRoot) ? "尚未识别仓库，已保存为全局默认配置。" : "模型设置已保存到 .auto/model.json。";
             return Task.CompletedTask;
         });
         detect.Click += async (s, e) => await RunAsync("识别项目", async (token, run) => {
-            await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(token); manual.IsChecked = false; directory.Text = RepositoryDiscovery.FindCurrent(); await ReadChangesAsync(token, run);
+            await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(token); manual.IsChecked = false; IdentifyScope(); await ReadChangesAsync(token, run);
         }, repositoryStatus);
         refresh.Click += async (s, e) => await RunAsync("读取变更", async (token, run) => {
-            if (manual.IsChecked != true) directory.Text = RepositoryDiscovery.FindCurrent();
+            if (manual.IsChecked != true) {
+                await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(token);
+                IdentifyScope();
+            }
             await ReadChangesAsync(token, run);
         }, repositoryStatus);
-        generate.Click += async (s, e) => await RunAsync("生成提交说明", async (token, run) => {
-            var selected = snapshot ?? throw new InvalidOperationException("请先读取变更。");
-            var settings = CurrentSettings();
-            var currentRules = rules.Text;
-            run.Context = $"{(git.IsTfvc ? "TFVC" : "Git")} · {selected.Root} · {settings.Model}\n{ruleSource.Text}";
-
-            var apiKey = RequestKey();
-            if (!string.IsNullOrWhiteSpace(result.Text) && !Confirm("重新生成提交说明？",
-                (draft.Edited ? "当前说明包含手动修改。" : "当前已有提交说明。") + "新结果生成成功后将替换当前内容；失败或取消会保留原内容。", "重新生成")) {
-                status.Text = "已取消重新生成，原内容已保留。"; return;
-            }
-            if (selected.CanStageAll) {
-                if (!Confirm("暂存全部 Git 更改？", selected.Root + "\n将暂存此仓库内的修改、删除及未被忽略的新增文件，然后生成提交说明。", "暂存全部并生成")) {
-                    status.Text = "已取消暂存。"; return;
-                }
-                selected = await git.StageAllAsync(selected, token);
-                ShowSnapshot(selected);
-                if (!selected.HasChanges) { status.Text = "暂存后没有可用于生成说明的差异。"; return; }
-            }
-            var needsBatching = CommitGenerator.NeedsBatching(selected, currentRules, settings.MaxInputCharacters);
-            run.Context += $"\n{selected.Files.Count} 个文件 · {(needsBatching ? "分批生成" : "直接生成")}";
-            using var capture = needsBatching ? new FileStream(Path.Combine(Path.GetTempPath(), $"AutoCommit-{Guid.NewGuid():N}.diff"),
-                FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 8192, FileOptions.DeleteOnClose) : null;
-            status.Text = needsBatching ? "正在校验并读取完整变更以准备分批…" : "正在校验变更…";
-            ChangeSnapshot current;
-            var snapshotTimer = System.Diagnostics.Stopwatch.StartNew();
-            using (var writer = capture == null ? null : new StreamWriter(capture, new UTF8Encoding(false), 8192, leaveOpen: true))
-                current = await git.ReadAsync(directory.Text, token, includeTfvcDiff: false, capture: writer);
-            run.Write($"生成前读取快照 {selected.Files.Count} 项 {snapshotTimer.ElapsedMilliseconds} ms");
-            EnsureSame(selected, current);
-            if (capture != null) capture.Position = 0;
-            using var reader = capture == null ? null : new StreamReader(capture, Encoding.UTF8, false, 8192, leaveOpen: true);
-            generationPending = true; attempt.Text = run.Context + "\n正在请求模型…";
-            draftState.Text = "生成中 · 原内容已保留"; cancel.Content = "取消生成";
-            status.Text = "正在生成，原内容已保留…";
-            GenerationResult response;
-            var batchProgress = new Progress<string>(message => { run.Write(message); if (generationPending && latestGeneration == run) { status.Text = message; if (stages.IsVisible) stages.Text = run.StageText(); } });
-            try {
-                response = await Task.Run(() => new CommitGenerator(Client, count => run.Requests = count).GenerateAsync(selected, currentRules, settings,
-                    apiKey, token, reader, batchProgress, run.Write), token);
-                modelStatus.Text = response.FallbackReason == null ? "模型：调用成功" : "模型：" + response.FallbackReason;
-            }
-            catch (Exception ex) { modelStatus.Text = "模型调用失败：" + ex.Message; throw; }
-
-            generationPending = false;
-            run.Response = response;
-            run.Write($"模型结束 请求 {response.Requests} 次");
-            snapshotTimer.Restart();
-            current = await git.ReadAsync(directory.Text, token, includeTfvcDiff: false);
-            run.Write($"生成后读取快照 {snapshotTimer.ElapsedMilliseconds} ms");
-            token.ThrowIfCancellationRequested();
-            EnsureSame(selected, current);
-            if (response.FallbackReason != null && !string.IsNullOrWhiteSpace(result.Text) &&
-                !Confirm("使用" + SummaryKind(response) + "？", response.FallbackReason + " 选择使用会替换现有说明。", "使用该摘要", "保留原稿")) {
-                status.Text = "已保留原稿。"; return;
-            }
-            token.ThrowIfCancellationRequested();
-            draft.Accept(response, selected); run.Applied = true; ApplyDraft(); result.Focus();
-            status.Text = response.FallbackReason == null ? "已生成，请核对提交规范及事实准确性。" : "已生成" + SummaryKind(response) + "。" + response.FallbackReason;
-            run.Write("草稿已回填");
-        }, operationTimeout: false, generating: true);
-        copy.Click += async (s, e) => await RunAsync("复制说明", async (token, run) => {
-            var text = result.Text;
-            var copyReason = draft.Committed ? "此说明已用于提交。" : draft.Snapshot == null ? "此说明没有对应的已读取变更。" : "";
-            if (copyReason.Length == 0) {
-                try {
-                    var current = await git.ReadAsync(directory.Text, token, includeTfvcDiff: false);
-                    if (draft.Snapshot!.Root != current.Root || draft.Snapshot.Fingerprint != current.Fingerprint)
-                        copyReason = "当前变更已变化，此说明可能过期。";
-                } catch (Exception ex) when (!(ex is OperationCanceledException)) {
-                    copyReason = "无法确认当前变更：" + ex.Message;
-                }
-            }
-            if (copyReason.Length != 0) {
-                var choice = ConfirmStaleCopy(copyReason);
-                if (choice == CopyChoice.Reload) { await ReadChangesAsync(token, run); return; }
-                if (choice != CopyChoice.Copy) { status.Text = "已取消复制。"; return; }
-            }
-            var copied = await ClipboardRetry.TryWriteAsync(() => Clipboard.SetText(text), token);
-            if (!copied) {
-                result.Focus(); result.SelectAll();
-                status.Text = "剪贴板暂时无法打开，未完成复制。说明已保留并选中，请稍后按 Ctrl+C，或关闭占用剪贴板的软件后重试。";
-                return;
-            }
-            status.Text = copyReason.Length == 0 ? "已复制提交说明。" : "已按你的选择复制原说明，请核对后使用。";
-        });
         commit.Click += async (s, e) => await RunAsync("提交或签入", async (token, run) => {
             var selected = draft.Snapshot ?? throw new InvalidOperationException("请先生成提交说明。");
             EnsureSame(selected, await git.ReadAsync(directory.Text, token, includeTfvcDiff: false));
@@ -359,7 +363,9 @@ internal sealed partial class CommitControl : UserControl
         Loaded += async (s, e) => {
             if (initialized) return; initialized = true;
             if (manual.IsChecked != true && cancellation == null)
-                await RunAsync("初始化读取", async (token, run) => { directory.Text = RepositoryDiscovery.FindCurrent(); await ReadChangesAsync(token, run); }, repositoryStatus);
+                await RunAsync("初始化读取", async (token, run) => {
+                    if (IdentifyScope(onStartup: true)) await ReadChangesAsync(token, run);
+                }, repositoryStatus);
         };
         try {
             loadingSettings = true;
@@ -370,29 +376,180 @@ internal sealed partial class CommitControl : UserControl
             var legacyUnbound = SettingsStore.MigrateLegacyKey();
             LoadCredential();
             if (legacyUnbound) status.Text = "旧本机 Key 缺少原服务地址，已备份。请为当前地址重新保存共享 Key。";
-            if (legacyUnbound || keyUnavailable) settingsSection.IsSelected = true;
+            if (legacyUnbound || keyUnavailable) Navigate(settingsSection);
             settingsSaved = SettingsStore.HasGlobalSettings; UpdateConfigurationStatus();
         }
         catch { status.Text = "无法加载本地设置，请重新填写。"; }
         finally { loadingSettings = false; }
         cancel.Visibility = Visibility.Collapsed;
         UpdateActions();
-        Unloaded += (s, e) => { cancellation?.Cancel(); CloseViews(); };
+        Unloaded += (s, e) => {
+            if (cancel.IsEnabled) cancelUserOperation?.Invoke();
+            previewDelay.Stop(); credentialDelay.Stop();
+            previewRevision++;
+            CloseViews();
+        };
+    }
+
+    private Task GenerateAsync() => RunAsync("生成提交说明", async (token, run) => {
+        var selected = snapshot ?? throw new InvalidOperationException("请先读取变更。");
+        var settings = CurrentSettings();
+        var currentRules = rules.Text;
+        run.Context = $"{(git.IsTfvc ? "TFVC" : "Git")} · {selected.Root} · {settings.Model}\n{ruleSource.Text}";
+
+        var apiKey = RequestKey();
+        if (!string.IsNullOrWhiteSpace(result.Text) && !Confirm("重新生成提交说明？",
+            (draft.Edited ? "当前说明包含手动修改。" : "当前已有提交说明。") + "新结果生成成功后将替换当前内容；失败或取消会保留原内容。", "重新生成")) {
+            status.Text = "已取消重新生成，原内容已保留。"; return;
+        }
+        if (selected.CanStageAll) {
+            if (!Confirm("暂存全部 Git 更改？", selected.Root + "\n将暂存此仓库内的修改、删除及未被忽略的新增文件，然后生成提交说明。", "暂存全部并生成")) {
+                status.Text = "已取消暂存。"; return;
+            }
+            selected = await git.StageAllAsync(selected, token);
+            run.StagedAll = true;
+            token.ThrowIfCancellationRequested();
+            ShowSnapshot(selected);
+            if (!selected.HasChanges) { status.Text = "暂存后没有可用于生成说明的差异。"; return; }
+        }
+        var needsBatching = await Task.Run(() => CommitGenerator.NeedsBatching(selected, currentRules, settings.MaxInputCharacters), token);
+        run.Context += $"\n{selected.Files.Count} 个文件 · {(needsBatching ? "分批生成" : "直接生成")}";
+        using var capture = needsBatching ? new FileStream(Path.Combine(Path.GetTempPath(), $"AutoCommit-{Guid.NewGuid():N}.diff"),
+            FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 8192, FileOptions.DeleteOnClose) : null;
+        status.Text = needsBatching ? "正在校验并读取完整变更以准备分批…" : "正在校验变更…";
+        ChangeSnapshot current;
+        var snapshotTimer = System.Diagnostics.Stopwatch.StartNew();
+        using (var writer = capture == null ? null : new StreamWriter(capture, new UTF8Encoding(false), 8192, leaveOpen: true))
+            current = await git.ReadAsync(directory.Text, token, includeTfvcDiff: false, capture: writer);
+        run.Write($"生成前读取快照 {selected.Files.Count} 项 {snapshotTimer.ElapsedMilliseconds} ms");
+        EnsureSame(selected, current);
+        if (capture != null) capture.Position = 0;
+        using var reader = capture == null ? null : new StreamReader(capture, Encoding.UTF8, false, 8192, leaveOpen: true);
+        generationPending = true; attempt.Text = run.Context + "\n正在请求模型…";
+        draftState.Text = "生成中 · 原内容已保留"; cancel.Content = "取消生成";
+        status.Text = "正在生成，原内容已保留…";
+        GenerationResult response;
+        var batchProgress = new Progress<string>(message => { run.Write(message); if (generationPending && latestGeneration == run) { status.Text = message; if (stages.IsVisible) stages.Text = run.StageText(); } });
+        try {
+            response = await Task.Run(() => new CommitGenerator(Client, count => run.Requests = count).GenerateAsync(selected, currentRules, settings,
+                apiKey, token, reader, batchProgress, run.Write), token);
+            modelStatus.Text = response.FallbackReason == null ? "模型：调用成功" : "模型：" + response.FallbackReason;
+        }
+        catch (Exception ex) { modelStatus.Text = "模型调用失败：" + ex.Message; throw; }
+
+        generationPending = false;
+        status.Text = "正在复核生成后的变更范围…";
+        run.Response = response;
+        run.Write($"模型结束 请求 {response.Requests} 次");
+        snapshotTimer.Restart();
+        current = await git.ReadAsync(directory.Text, token, includeTfvcDiff: false);
+        run.Write($"生成后读取快照 {snapshotTimer.ElapsedMilliseconds} ms");
+        token.ThrowIfCancellationRequested();
+        EnsureSame(selected, current);
+        if (response.FallbackReason != null && !string.IsNullOrWhiteSpace(result.Text) &&
+            !Confirm("使用" + SummaryKind(response) + "？", response.FallbackReason + " 选择使用会替换现有说明。", "使用该摘要", "保留原稿")) {
+            status.Text = "已保留原稿。"; return;
+        }
+        token.ThrowIfCancellationRequested();
+        draft.Accept(response, selected); run.Applied = true; ApplyDraft(); result.Focus();
+        status.Text = response.FallbackReason == null ? "已生成，请核对提交规范及事实准确性。" : "已生成" + SummaryKind(response) + "。" + response.FallbackReason;
+        run.Write("草稿已回填");
+    }, operationTimeout: false, generating: true);
+
+    private Task CopyDraftAsync() => RunAsync("复制说明", async (token, run) => {
+        var text = result.Text;
+        var copyReason = draft.Committed ? "此说明已用于提交。" : draft.Snapshot == null ? "此说明没有对应的已读取变更。" : snapshot == null ? "当前范围尚未核对。" : "";
+        if (copyReason.Length == 0) {
+            try {
+                var current = await git.ReadAsync(directory.Text, token, includeTfvcDiff: false);
+                if (draft.Snapshot!.Root != current.Root || draft.Snapshot.Fingerprint != current.Fingerprint)
+                    copyReason = "当前变更已变化，此说明可能过期。";
+            } catch (Exception ex) when (!(ex is OperationCanceledException)) {
+                copyReason = "无法确认当前变更：" + ex.Message;
+            }
+        }
+        if (copyReason.Length != 0) {
+            var choice = ConfirmStaleCopy(copyReason);
+            if (choice == CopyChoice.Reload) {
+                if (manual.IsChecked != true) {
+                    await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(token);
+                    IdentifyScope();
+                }
+                await ReadChangesAsync(token, run);
+                return;
+            }
+            if (choice != CopyChoice.Copy) { status.Text = "已取消复制。"; return; }
+        }
+        var copied = await ClipboardRetry.TryWriteAsync(() => Clipboard.SetText(text), token);
+        if (!copied) {
+            result.Focus(); result.SelectAll();
+            status.Text = "剪贴板暂时无法打开，未完成复制。说明已保留并选中，请稍后按 Ctrl+C，或关闭占用剪贴板的软件后重试。";
+            return;
+        }
+        status.Text = copyReason.Length == 0 ? "已复制提交说明。" : "已按你的选择复制原说明，请核对后使用。";
+    });
+
+    private void ClearScope(string message)
+    {
+        snapshot = null;
+        InvalidateViews();
+        openRules.IsEnabled = false;
+        files.Clear();
+        diff.Clear();
+        summary.Text = repositoryStatus.Text = message;
+        UpdateActions();
+    }
+
+    private bool IdentifyScope(bool onStartup = false)
+    {
+        ThreadHelper.ThrowIfNotOnUIThread();
+        ClearScope("正在识别范围；已有草稿保留。");
+        const string hint = "打开项目后点击刷新，或在「切换范围」中手工指定仓库。";
+        string? path;
+        try { path = RepositoryDiscovery.FindCurrent(); }
+        catch (System.Runtime.InteropServices.COMException ex) when (onStartup && ex.ErrorCode == unchecked((int)0x80004005)) {
+            path = null;
+        }
+        catch {
+            summary.Text = "范围未确认，请重新识别或手工指定目录。";
+            throw;
+        }
+        if (string.IsNullOrWhiteSpace(path)) {
+            summary.Text = "尚未选择仓库";
+            repositoryStatus.Text = status.Text = hint;
+            if (!onStartup) throw new InvalidOperationException(hint);
+            return false;
+        }
+        directory.Text = path;
+        return true;
     }
 
     private async Task ReadChangesAsync(CancellationToken token, RunLog readLog)
     {
-        InvalidateViews(); openRules.IsEnabled = false; snapshot = null; diff.Clear(); files.Clear();
-        summary.Text = "当前范围尚未读取成功。";
+        ClearScope("当前范围尚未读取成功。");
         summary.ToolTip = directory.Text;
         readLog.Write("开始读取变更");
         var current = await git.ReadAsync(directory.Text, token, detectTfvcScope: manual.IsChecked != true);
-        if (git.IsTfvc) directory.Text = current.Root;
+        token.ThrowIfCancellationRequested();
+        var expandedScope = git.IsTfvc && manual.IsChecked != true &&
+            !string.Equals(Path.GetFullPath(directory.Text).TrimEnd(Path.DirectorySeparatorChar),
+                current.Root.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase);
         readLog.Write($"读取完成 {current.Files.Count} 项");
-        var modelPath = ProjectConfiguration.ModelPath(current.Root);
-        var modelJson = File.Exists(modelPath) ? File.ReadAllText(modelPath) : "";
-        if (!string.Equals(projectRoot, current.Root, StringComparison.OrdinalIgnoreCase) || loadedModelJson != modelJson) {
-            var projectSettings = ProjectConfiguration.LoadOrDefault(current.Root, SettingsStore.Load());
+        var modelData = await Task.Run(() => ProjectConfiguration.TryReadModelText(current.Root), token);
+        token.ThrowIfCancellationRequested();
+        var hasModel = modelData != null;
+        var modelJson = modelData ?? "";
+        if (!string.Equals(projectRoot, current.Root, StringComparison.OrdinalIgnoreCase) || loadedModelJson != modelJson || (hasModel && modelJson.Length == 0)) {
+            if ((settingsDirty || editingKey) && !Confirm("加载范围配置？",
+                "当前设置或凭据有未保存输入。加载 " + current.Root + " 的配置将替换这些输入。", "放弃输入并加载", "保留当前设置")) {
+                status.Text = "已保留当前设置，目标范围尚未应用。可在设置中保存后重新读取。";
+                return;
+            }
+            ModelSettings projectSettings;
+            try { projectSettings = hasModel ? ProjectConfiguration.ParseModel(modelJson) : SettingsStore.Load(); }
+            catch (Newtonsoft.Json.JsonException ex) when (hasModel) {
+                throw new InvalidOperationException("模型配置格式有误，请修正后重读：" + ProjectConfiguration.ModelPath(current.Root), ex);
+            }
             loadingSettings = true;
             try {
                 endpoint.Text = projectSettings.BaseUrl; model.Text = projectSettings.Model;
@@ -402,23 +559,31 @@ internal sealed partial class CommitControl : UserControl
                 projectRoot = current.Root; loadedModelJson = modelJson;
                 LoadCredential(readLog);
             } finally { loadingSettings = false; }
-            settingsSaved = modelJson.Length != 0;
+            settingsDirty = false;
+            settingsSaved = hasModel;
             modelStatus.Text = "模型：当前设置尚未测试";
             UpdateConfigurationStatus();
-            if (keyUnavailable) settingsSection.IsSelected = true;
+            if (keyUnavailable) Navigate(settingsSection);
         }
+        if (git.IsTfvc) directory.Text = current.Root;
         var path = ProjectConfiguration.RulesPath(current.Root);
         if (File.Exists(path) && new FileInfo(path).Length > 65536) throw new InvalidOperationException("规范文件超过 64KB。");
         var incomingRules = File.Exists(path) ? File.ReadAllText(path) : DefaultRules.Text;
         var changedSource = loadedRulePath != path || loadedRuleText != incomingRules;
         var temporary = rules.Text != loadedRuleText;
         if (!temporary || (changedSource && Confirm("加载仓库提交规范？", "当前规范包含临时修改。加载将替换这些修改；取消则继续使用当前规范。", "加载规范")))
+        {
             rules.Text = incomingRules;
+            ruleOrigin = File.Exists(path) ? path : "内置规范";
+        }
         loadedRuleText = incomingRules;
         loadedRulePath = path;
         openRules.IsEnabled = File.Exists(path);
         UpdateRuleSource();
         ShowSnapshot(current);
+        scopeNotice.Text = expandedScope ? "自动扩大至共同映射目录：" + current.Root : "";
+        scopeNotice.Visibility = Visible(expandedScope);
+        scopeOrigin.Text = (manual.IsChecked == true ? "手工范围 · " : expandedScope ? "自动扩大至共同映射目录 · " : "自动识别 · ") + current.Root;
     }
 
     private void ShowSnapshot(ChangeSnapshot current)
@@ -428,8 +593,7 @@ internal sealed partial class CommitControl : UserControl
         files.Text = FormatFiles(current);
         commit.Content = git.IsTfvc ? "签入 TFS 服务器" : "提交到本地 Git";
         repositoryStatus.Text = (git.IsTfvc ? "TFVC：" : "Git：") + "读取成功 · " + current.Root;
-        summary.Text = (git.IsTfvc ? current.Root : new DirectoryInfo(current.Root).Name) + " · " + (git.IsTfvc ? "工作区：" + current.Branch.Substring("TFVC / ".Length) : "分支：" + current.Branch) + " · " + current.Files.Count +
-            (git.IsTfvc ? " 项包含的更改" : " 个暂存文件");
+        summary.Text = (git.IsTfvc ? "TFVC" : "Git · " + new DirectoryInfo(current.Root).Name) + " · " + (git.IsTfvc ? "工作区：" + current.Branch.Substring("TFVC / ".Length) : current.Branch);
         summary.ToolTip = current.Root + "\n" + current.Statistics;
         if (current.HasChanges)
             status.Text = !string.IsNullOrWhiteSpace(draft.Text) && !draft.Matches(current) ? "变更已读取，已有说明已保留并标记过期。请重新生成。" : "";
@@ -442,9 +606,35 @@ internal sealed partial class CommitControl : UserControl
 
     private void UpdateDiffPreview()
     {
-        if (snapshot == null) { diff.Clear(); return; }
-        try { diff.Text = CommitGenerator.PreviewDiff(snapshot, rules.Text, inputBudget); }
-        catch (InvalidOperationException ex) { diff.Text = status.Text = ex.Message; }
+        previewRevision++;
+        diff.Clear();
+        SchedulePreview();
+    }
+
+    private void SchedulePreview()
+    {
+        previewDelay.Stop();
+        if (diff.IsVisible && snapshot != null && IsLoaded) previewDelay.Start();
+    }
+
+    private async System.Threading.Tasks.Task<bool> RenderPreviewAsync()
+    {
+        var selected = snapshot;
+        var revision = previewRevision;
+        if (selected == null || !IsLoaded) return false;
+        if (renderedRevision == revision) return true;
+        var text = rules.Text;
+        var budget = inputBudget;
+        try {
+            var preview = await Task.Run(() => CommitGenerator.PreviewDiff(selected, text, budget));
+            if (!IsLoaded || snapshot != selected || previewRevision != revision) return false;
+            diff.Text = preview;
+            renderedRevision = revision;
+            return true;
+        } catch (Exception ex) {
+            if (snapshot == selected && previewRevision == revision) status.Text = "差异预览失败：" + ex.Message;
+            return false;
+        }
     }
 
     private static string TokenValue(long? value) => value?.ToString("N0") ?? "服务未返回";
@@ -472,8 +662,7 @@ internal sealed partial class CommitControl : UserControl
     private bool ValidateSettings(bool forRequest = true)
     {
         var valid = Uri.TryCreate(endpoint.Text, UriKind.Absolute, out var address) && (address.Scheme == "http" || address.Scheme == "https");
-        validation.Text = !valid ? "请输入有效的 HTTP(S) 服务地址。" : string.IsNullOrWhiteSpace(model.Text) ? "请填写模型名称。" : "";
-        if (forRequest && valid && validation.Text.Length == 0 && address.Scheme == "http" && allowHttp.IsChecked != true) validation.Text = "请在设置中明确允许 HTTP 或使用 HTTPS 地址。";
+        validation.Text = CommitGenerator.ValidateSettings(CurrentSettings(), forRequest);
         allowHttp.Visibility = Visible(valid && address.Scheme == "http");
         return string.IsNullOrEmpty(validation.Text);
     }
@@ -483,17 +672,20 @@ internal sealed partial class CommitControl : UserControl
         UpdateActions();
         if (loadingSettings) return;
         modelStatus.Text = "模型：当前设置尚未测试";
+        settingsDirty = true;
         settingsSaved = false;
         UpdateConfigurationStatus();
     }
 
     private void UpdateConfigurationStatus()
     {
+        save.ToolTip = string.IsNullOrEmpty(projectRoot) ? "本机默认设置" : ProjectConfiguration.ModelPath(projectRoot);
         save.Content = string.IsNullOrEmpty(projectRoot) ? "保存本机默认配置" : "保存项目配置";
         configurationStatus.Text = settingsSaved ?
             (string.IsNullOrEmpty(projectRoot) ? "配置来源：本机默认设置（已保存）" : "配置来源：项目 .auto/model.json（已保存）") :
             (string.IsNullOrEmpty(projectRoot) ? "配置来源：本机默认设置；当前内容尚未保存" :
                 loadedModelJson.Length == 0 ? "配置来源：本机默认设置；项目尚无 model.json" : "配置来源：项目 .auto/model.json；当前修改尚未保存");
+        if (projectRoot.Length != 0) configurationStatus.Text += "\n设置目标：" + projectRoot;
     }
 
     private static string FormatFiles(ChangeSnapshot current)
@@ -513,21 +705,34 @@ internal sealed partial class CommitControl : UserControl
     private void UpdateActions()
     {
         var busy = cancellation != null;
+        if (snapshot == null) inlineFiles.IsExpanded = false;
+        inlineFiles.Visibility = Visible(snapshot != null);
+        scopeOrigin.Visibility = Visible(snapshot != null);
+        if (snapshot == null) scopeNotice.Visibility = Visibility.Collapsed;
+        inlineCount.Text = snapshot == null ? "" : snapshot.Files.Count + (git.IsTfvc ? " 项包含的更改" : " 个暂存文件");
+        AutomationProperties.SetName(inlineFiles, inlineCount.Text);
         var hasText = !string.IsNullOrWhiteSpace(result.Text);
-        count.Text = "标题 " + result.Text.Split('\n')[0].TrimEnd('\r').Length + " / 72 字符（默认建议） · 共 " + result.Text.Length + " 字符";
+        var firstLineEnd = result.Text.IndexOfAny(new[] { '\r', '\n' });
+        var titleLength = firstLineEnd < 0 ? result.Text.Length : firstLineEnd;
+        count.Text = $"标题 {titleLength} 字符 · 共 {result.Text.Length} 字符";
         generate.Content = snapshot?.CanStageAll == true ? "暂存全部并生成说明…" : hasText ? "重新生成" : "生成提交说明";
+        generate.ToolTip = generate.Content + " (Alt+G)";
         var configured = ValidateSettings();
         var ready = snapshot?.HasChanges == true || snapshot?.CanStageAll == true;
         configure.Visibility = Visible(!configured);
         configure.IsEnabled = !busy;
-        refresh.Content = snapshot == null ? draft.Committed ? "读取下一组变更" : "读取变更" : "刷新";
-        copy.Visibility = Visible(hasText);
+        var refreshName = snapshot == null ? draft.Committed ? "读取下一组变更" : "读取变更" : "刷新";
+        refresh.ToolTip = refreshName + " (Alt+R)";
+        AutomationProperties.SetName(refresh, refreshName);
+        var narrow = ActualWidth > 0 && ActualWidth < 410;
+        copy.Visibility = Visible(hasText && !narrow);
         undo.Visibility = Visible(draft.CanUndo);
         generate.Visibility = Visible(ready && configured);
         generate.IsEnabled = !busy && ready && configured;
         sendHint.Text = !configured ? validation.Text : ready
             ? "将向 " + new Uri(endpoint.Text.Trim()).Authority + " 发送所选变更和" + (rules.Text != loadedRuleText ? "临时规范。" : "提交规范。") : "";
         count.Visibility = Visible(hasText);
+        System.Windows.Input.CommandManager.InvalidateRequerySuggested();
         var canSubmit = hasText && draft.Matches(snapshot);
         commit.Visibility = Visible(canSubmit);
         commit.FontWeight = FontWeights.SemiBold;
@@ -535,85 +740,15 @@ internal sealed partial class CommitControl : UserControl
         copy.IsEnabled = !busy && hasText;
         commit.IsEnabled = !busy && canSubmit;
         undo.IsEnabled = !busy && draft.CanUndo;
-        draftState.Text = !hasText ? "待生成" : draft.Committed ? "已提交" : draft.Snapshot == null ? "手写草稿" :
+        draftState.Text = draft.Committed ? "已完成" : !hasText ? "待生成" : draft.Snapshot == null ? "手写草稿" :
             !draft.Matches(snapshot) ? "变更待重新核对 · 已保留草稿" : draft.Edited ? "已手动编辑" : "待审核";
         if (hasText && draft.Response?.FallbackReason != null) draftState.Text += " · " + SummaryKind(draft.Response);
-    }
-
-    private bool Confirm(string title, string message, string accept, string decline = "取消")
-    {
-        var dialog = new Window { Title = title, Width = 420, SizeToContent = SizeToContent.Height, ResizeMode = ResizeMode.NoResize,
-            WindowStartupLocation = WindowStartupLocation.CenterOwner, ShowInTaskbar = false };
-        var owner = Window.GetWindow(this); if (owner != null) dialog.Owner = owner;
-        dialog.SetResourceReference(BackgroundProperty, VsBrushes.WindowKey); dialog.SetResourceReference(ForegroundProperty, VsBrushes.WindowTextKey);
-        var panel = new StackPanel { Margin = new Thickness(20) }; dialog.Content = panel;
-        panel.Children.Add(new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 18) });
-        var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
-        var no = new Button { Content = decline, IsCancel = true, IsDefault = true, Padding = new Thickness(14, 6, 14, 6), Margin = new Thickness(0, 0, 8, 0) };
-        var yes = new Button { Content = accept, Padding = new Thickness(14, 6, 14, 6) }; yes.Click += (s, e) => dialog.DialogResult = true;
-        buttons.Children.Add(no); buttons.Children.Add(yes); panel.Children.Add(buttons); dialog.Loaded += (s, e) => no.Focus();
-        return dialog.ShowDialog() == true;
-    }
-
-    private enum CopyChoice { Cancel, Reload, Copy }
-
-    private CopyChoice ConfirmStaleCopy(string reason)
-    {
-        var choice = CopyChoice.Cancel;
-        var dialog = new Window { Title = "复制前核对说明", Width = 500, SizeToContent = SizeToContent.Height,
-            WindowStartupLocation = WindowStartupLocation.CenterOwner, Owner = Window.GetWindow(this) };
-        var panel = new StackPanel { Margin = new Thickness(20) }; dialog.Content = panel;
-        panel.Children.Add(new TextBlock { Text = reason + "\n你可以重新读取变更，或明确选择复制当前说明。", TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 0, 0, 18) });
-        var buttons = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Right };
-        var cancelButton = new Button { Content = "取消", IsCancel = true, IsDefault = true };
-        var reloadButton = new Button { Content = "重新读取" };
-        var copyButton = new Button { Content = "仍复制此说明" };
-        foreach (var button in new[] { cancelButton, reloadButton, copyButton }) {
-            button.Padding = new Thickness(12, 6, 12, 6); button.Margin = new Thickness(4);
-            buttons.Children.Add(button);
-        }
-        cancelButton.Click += (s, e) => dialog.DialogResult = false;
-        reloadButton.Click += (s, e) => { choice = CopyChoice.Reload; dialog.DialogResult = true; };
-        copyButton.Click += (s, e) => { choice = CopyChoice.Copy; dialog.DialogResult = true; };
-        panel.Children.Add(buttons); dialog.Loaded += (s, e) => cancelButton.Focus();
-        dialog.ShowDialog(); return choice;
-    }
-
-    private bool ConfirmCommit(ChangeSnapshot selected, string message)
-    {
-        var tfvc = selected.Branch.StartsWith("TFVC / ", StringComparison.Ordinal);
-        var dialog = new Window { Title = tfvc ? "确认签入 TFS 服务器" : "确认提交到本地 Git",
-            Width = 620, Height = 590, MinWidth = 440, MinHeight = 400, ResizeMode = ResizeMode.CanResize,
-            WindowStartupLocation = WindowStartupLocation.CenterOwner, Owner = Window.GetWindow(this) };
-        var shell = new DockPanel { Margin = new Thickness(20) }; dialog.Content = shell;
-        var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
-        DockPanel.SetDock(buttons, Dock.Bottom); shell.Children.Add(buttons);
-        var no = new Button { Content = "取消", IsCancel = true, IsDefault = true };
-        var yes = new Button { Content = tfvc ? "签入服务器" : "提交到本地" };
-        foreach (var button in new[] { no, yes }) {
-            button.Padding = new Thickness(14, 6, 14, 6); button.Margin = new Thickness(4); buttons.Children.Add(button);
-        }
-        no.Click += (s, e) => dialog.DialogResult = false;
-        yes.Click += (s, e) => dialog.DialogResult = true;
-        var panel = new StackPanel(); shell.Children.Add(panel);
-        panel.Children.Add(new TextBlock { Text = (tfvc ? "工作区：" + selected.Branch.Substring("TFVC / ".Length) : "分支：" + selected.Branch) + "\n范围：" + selected.Root +
-            "\n" + selected.Files.Count + (tfvc ? " 项 Team Explorer 包含的更改，均位于所选目录范围内。" : " 个暂存文件；提交后不会推送。"),
-            TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 10) });
-        panel.Children.Add(new TextBlock { Text = "变更文件", FontWeight = FontWeights.SemiBold });
-        panel.Children.Add(new TextBox { Text = FormatFiles(selected), IsReadOnly = true, Height = 190,
-            FontFamily = new System.Windows.Media.FontFamily("Consolas"),
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto });
-        panel.Children.Add(new TextBlock { Text = "提交说明", FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 10, 0, 0) });
-        panel.Children.Add(new TextBox { Text = message, IsReadOnly = true, Height = 190, TextWrapping = TextWrapping.Wrap,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
-        dialog.Loaded += (s, e) => no.Focus();
-        return dialog.ShowDialog() == true;
     }
 
     private void LoadCredential(RunLog? log = null)
     {
         var scope = KeyScope.Shared;
+        credentialDelay.Stop();
         loadingKey = true;
         try {
             editingKey = false;
@@ -631,7 +766,9 @@ internal sealed partial class CommitControl : UserControl
                 " Key 无法读取，请重新填写并保存，或选择其他凭据方式。";
             log?.Write("凭据读取失败 " + scope + " " + ex.GetType().Name);
         } finally {
-            credentialChoice.SelectedIndex = scope == KeyScope.Project ? 1 : scope == KeyScope.Anonymous ? 3 : 0;
+            hasCredentialOverride = scope != KeyScope.Shared;
+            credentialChoice.SelectedIndex = scope == KeyScope.Project ? 1 : scope == KeyScope.Anonymous ? 2 : 0;
+            UpdateCredentialActions();
             loadingKey = false;
         }
     }
@@ -646,9 +783,10 @@ internal sealed partial class CommitControl : UserControl
 
     private void FocusMissingSetting()
     {
-        if (!Uri.TryCreate(endpoint.Text, UriKind.Absolute, out var address) || (address.Scheme != "https" && address.Scheme != "http")) endpoint.Focus();
+        if (!CommitGenerator.IsValidBaseUrl(endpoint.Text.Trim())) endpoint.Focus();
         else if (string.IsNullOrWhiteSpace(model.Text)) model.Focus();
-        else allowHttp.Focus();
+        else if (allowHttp.IsVisible && allowHttp.IsChecked != true) allowHttp.Focus();
+        else endpoint.Focus();
     }
 
     private void UpdateCredentialActions()
@@ -658,8 +796,8 @@ internal sealed partial class CommitControl : UserControl
         sharedHint.Visibility = Visible(choice == 0);
         saveShared.Visibility = Visible(choice == 0);
         saveProjectKey.Visibility = Visible(choice == 1);
-        useShared.Visibility = Visible(choice == 2);
-        anonymous.Visibility = Visible(choice == 3);
+        useShared.Visibility = Visible(projectRoot.Length != 0 && hasCredentialOverride && choice == 0);
+        anonymous.Visibility = Visible(choice == 2);
     }
 
     private string RequestKey()
@@ -671,8 +809,11 @@ internal sealed partial class CommitControl : UserControl
 
     private void SaveCredential(KeyScope? scope)
     {
-        if (!Uri.TryCreate(endpoint.Text.Trim(), UriKind.Absolute, out var uri) ||
-            (uri.Scheme != "https" && uri.Scheme != "http")) { credentialStatus.Text = "请先填写有效的服务地址。"; return; }
+        if (!CommitGenerator.IsValidBaseUrl(endpoint.Text.Trim())) {
+            credentialStatus.Text = "请填写不含认证信息、查询参数和片段的 HTTP(S) 服务地址。";
+            endpoint.Focus();
+            return;
+        }
         try {
             if ((scope == KeyScope.Project || scope == KeyScope.Shared) && string.IsNullOrEmpty(key.Password)) {
                 credentialStatus.Text = "请先填写要保存的 Key。"; return;
@@ -692,7 +833,7 @@ internal sealed partial class CommitControl : UserControl
         else {
             ProjectConfiguration.Initialize(projectRoot, SettingsStore.Load());
             ProjectConfiguration.Save(projectRoot, settings);
-            loadedModelJson = File.ReadAllText(ProjectConfiguration.ModelPath(projectRoot));
+            loadedModelJson = ProjectConfiguration.ReadModelText(projectRoot);
         }
     }
 
@@ -705,22 +846,25 @@ internal sealed partial class CommitControl : UserControl
     {
         if (!string.Equals(expected.Root, actual.Root, StringComparison.OrdinalIgnoreCase) || expected.Fingerprint != actual.Fingerprint)
         {
-            InvalidateViews(); openRules.IsEnabled = false; snapshot = null; files.Clear(); diff.Clear();
-            summary.Text = repositoryStatus.Text = "所选变更已变化，请重新读取。";
-            UpdateActions();
+            ClearScope("所选变更已变化，请重新读取。");
             throw new InvalidOperationException("仓库或选定的变更已变化。说明已保留，请重新读取并生成。");
         }
     }
     private async Task RunAsync(string operation, Func<CancellationToken, RunLog, Task> action, TextBlock? operationStatus = null, bool operationTimeout = true, bool generating = false)
     {
         if (cancellation != null) return;
+        var initiatingControl = System.Windows.Input.Keyboard.FocusedElement as UIElement;
         cancellation = operationTimeout ? new CancellationTokenSource(TimeSpan.FromMinutes(3)) : new CancellationTokenSource();
         refresh.IsEnabled = generate.IsEnabled = copy.IsEnabled = commit.IsEnabled = detect.IsEnabled = manual.IsEnabled = test.IsEnabled = save.IsEnabled = false;
         cancel.Visibility = Visibility.Visible; cancel.IsEnabled = true; progress.Visibility = Visibility.Visible; progress.IsIndeterminate = true;
         credentialChoice.IsEnabled = credentialActions.IsEnabled = directory.IsEnabled = endpoint.IsEnabled = model.IsEnabled = key.IsEnabled = allowHttp.IsEnabled = rules.IsEnabled = false;
         result.IsReadOnly = true; UpdateActions();
         if (operationStatus != null) operationStatus.Text = "处理中…";
-        status.Text = "处理中…";
+        status.Text = "正在" + operation + "…";
+        recovery.Visibility = copyError.Visibility = Visibility.Collapsed;
+        recover = null;
+        bool userCanceled = false;
+        cancelUserOperation = () => { userCanceled = true; cancellation?.Cancel(); };
         var run = new RunLog(generating);
         if (generating) {
             latestGeneration = run;
@@ -732,15 +876,15 @@ internal sealed partial class CommitControl : UserControl
         try { await action(cancellation.Token, run); }
         catch (OperationCanceledException) {
             run.Write("已取消或到时");
-            status.Text = !operationTimeout ? "操作已取消，原说明已保留。" :
-                "操作已取消或超时；若已发送请求，服务端仍可能计费用量。";
+            status.Text = userCanceled ? "操作已取消，原说明已保留。" : "操作已超时，请重新核对当前状态。";
         }
-        catch (HttpRequestException) { run.Write("连接失败"); status.Text = "连接失败，已有说明已保留。请检查服务地址、代理、防火墙及证书。"; }
-        catch (TfvcSelectionException ex) { run.Write(ex.Message); status.Text = "操作失败，已有说明已保留。\n" + ex.Message; }
-        catch (Exception ex) { run.Write("操作失败 " + ex.GetType().Name); status.Text = "操作失败，已有说明已保留。\n" + ex.Message; }
+        catch (HttpRequestException ex) { ShowFailure(operation, run, ex, "连接失败，请检查服务地址、代理、防火墙及证书。"); }
+        catch (TfvcSelectionException ex) { ShowFailure(operation, run, ex, ex.Message); }
+        catch (Exception ex) { ShowFailure(operation, run, ex, ex.Message); }
         finally {
+            if (run.StagedAll && !run.Applied) status.Text += "\n本次已暂存的 Git 更改保留在索引中。";
             run.Write("结束 " + operation);
-            if (operationStatus != null && (status.Text.StartsWith("操作失败") || status.Text.StartsWith("连接失败") || status.Text.StartsWith("操作已取消"))) operationStatus.Text = status.Text;
+            if (operationStatus != null && (status.Text.StartsWith("操作失败") || status.Text.StartsWith("连接失败") || status.Text.StartsWith("操作已取消") || status.Text.StartsWith("操作已超时"))) operationStatus.Text = status.Text;
             if (generating) {
                 generationPending = false;
                 run.Finish();
@@ -750,12 +894,36 @@ internal sealed partial class CommitControl : UserControl
             }
             cancel.Content = "取消";
             if (testUsage.Text.Contains("正在等待")) testUsage.Text = "连接测试未获得用量；请求仍可能产生费用。";
+            cancelUserOperation = null;
             cancellation.Dispose(); cancellation = null;
             credentialChoice.IsEnabled = credentialActions.IsEnabled = directory.IsEnabled = endpoint.IsEnabled = model.IsEnabled = key.IsEnabled = allowHttp.IsEnabled = rules.IsEnabled = true;
             cancel.Visibility = Visibility.Collapsed; cancel.IsEnabled = false; progress.Visibility = Visibility.Collapsed; progress.IsIndeterminate = false;
             refresh.IsEnabled = detect.IsEnabled = manual.IsEnabled = test.IsEnabled = save.IsEnabled = true; result.IsReadOnly = false; UpdateActions();
+            if (userCanceled && IsKeyboardFocusWithin && initiatingControl?.IsVisible == true) initiatingControl.Focus();
+            if (System.Windows.Automation.Peers.AutomationPeer.ListenerExists(System.Windows.Automation.Peers.AutomationEvents.LiveRegionChanged))
+                System.Windows.Automation.Peers.UIElementAutomationPeer.CreatePeerForElement(status)?.RaiseAutomationEvent(
+                    System.Windows.Automation.Peers.AutomationEvents.LiveRegionChanged);
         }
     }
+    private void ShowFailure(string operation, RunLog run, Exception ex, string reason)
+    {
+        run.Write("操作失败 " + ex.GetType().Name);
+        status.Text = "操作失败，已有说明已保留。\n" + reason;
+        var modelIssue = operation == "测试连接" || operation == "保存配置" || ex is HttpRequestException;
+        var writeIssue = operation == "提交或签入";
+        var next = modelIssue ? "检查模型设置" : writeIssue ? "核对变更" : "重新读取";
+        recovery.Content = next;
+        recover = () => {
+            if (modelIssue) { Navigate(settingsSection); FocusMissingSetting(); }
+            else if (writeIssue) { Navigate(details); files.Focus(); }
+            else refresh.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        };
+        // Arbitrary provider messages may include URLs, hook output or local paths.
+        errorDetails = $"操作：{operation}\n运行编号：{run.Id}\n错误类型：{ex.GetType().Name}\n下一步：{next}";
+        lastFailure.Text = errorDetails; lastFailure.Visibility = Visibility.Visible;
+        recovery.Visibility = copyError.Visibility = Visibility.Visible;
+    }
+
     private static TextBox Editor(double height) => new TextBox { AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, Height = height, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
     private static void Add(Panel panel, string title, Control control) { panel.Children.Add(new TextBlock { Text = title, Margin = new Thickness(0, 8, 0, 3), TextWrapping = TextWrapping.Wrap }); control.Padding = new Thickness(6); AutomationProperties.SetName(control, title); panel.Children.Add(control); }
 }

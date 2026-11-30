@@ -18,8 +18,15 @@
     <ProjectReference Include="../AutoCommit.Core/AutoCommit.Core.csproj" />
     <Reference Include="System.Windows.Forms" /><Reference Include="System.Security" /><Reference Include="System.Net.Http" /><Reference Include="System.Design" />
     <Compile Include="../AutoCommit.Vsix/*.cs" Link="%(Filename)%(Extension)" />
+    <EmbeddedResource Include="$(VSSDKInstall)\Empty.resx" Condition="Exists('$(VSSDKInstall)\Empty.resx')">
+      <MergeWithCTO>true</MergeWithCTO>
+      <ManifestResourceName>VSPackage</ManifestResourceName>
+    </EmbeddedResource>
     <VSCTCompile Include="../AutoCommit.Vsix/Commands.vsct"><ResourceName>Menus.ctmenu</ResourceName></VSCTCompile>
     <None Update="source.extension.vsixmanifest"><SubType>Designer</SubType></None>
+    <Resource Include="../AutoCommit.Vscode/resources/brand/*.png" Link="Resources/%(Filename)%(Extension)" />
+    <Content Include="../AutoCommit.Vscode/resources/brand/autocommit.png" Link="Resources/autocommit.png" IncludeInVSIX="true" />
+    <Content Include="AutoCommit.imagemanifest" IncludeInVSIX="true" />
     <Content Include="$(PkgNewtonsoft_Json)\lib\net45\Newtonsoft.Json.dll">
       <Link>Newtonsoft.Json.dll</Link><IncludeInVSIX>true</IncludeInVSIX>
     </Content>

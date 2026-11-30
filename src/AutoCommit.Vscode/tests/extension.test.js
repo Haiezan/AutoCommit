@@ -14,6 +14,12 @@ const extensionFile = path.join(extensionPath, 'extension.js');
 const loadFromExtension = createRequire(extensionFile);
 const stageAction = '暂存全部并生成';
 
+function deferred() {
+  let resolve;
+  const promise = new Promise(complete => { resolve = complete; });
+  return { promise, resolve };
+}
+
 function git(root, ...args) {
   return execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 }
@@ -36,12 +42,16 @@ async function createRepository(t) {
   return root;
 }
 
-async function runGenerate(root, { answer, initialText = '', secrets = { get: async () => undefined }, pick, input, command = 'autocommit.generate', multiRoot = false } = {}) {
+async function createHost(root, { answer, initialText = '', secrets = { get: async () => undefined }, pick, input,
+  multiRoot = false, coreOverrides = {}, modelScope = {}, onRequest } = {}) {
   const repo = { rootUri: { fsPath: root, scheme: 'file' }, inputBox: { value: initialText } };
-  const gitApi = { repositories: multiRoot ? [{}, repo] : [repo], getRepository: uri => uri === repo.rootUri ? repo : null };
+  const repositories = multiRoot ? [{ rootUri: { fsPath: path.join(root, 'other'), scheme: 'file' }, inputBox: { value: '' } }, repo] : [repo];
+  const gitApi = { repositories, getRepository: uri => repositories.find(item => item.rootUri.fsPath === uri.fsPath) };
   const commands = new Map();
+  const executed = [];
   const warnings = [];
   const errors = [];
+  const errorActions = [];
   const information = [];
   const requests = [];
   const authorization = [];
@@ -50,9 +60,18 @@ async function runGenerate(root, { answer, initialText = '', secrets = { get: as
   const settings = { baseUrl: 'https://example.test/v1', model: 'test-model', allowHttp: false, maxInputCharacters: 48000 };
   const vscode = {
     ProgressLocation: { Notification: 1 },
+    Uri: { joinPath: (uri, ...parts) => ({ scheme: uri.scheme, fsPath: path.join(uri.fsPath, ...parts) }) },
     extensions: { getExtension: () => ({ activate: async () => ({ getAPI: () => gitApi }) }) },
-    workspace: { getConfiguration: () => ({ get: key => settings[key] }) },
-    commands: { registerCommand: (name, run) => commands.set(name, run) },
+    workspace: { getConfiguration: () => ({ get: key => settings[key], inspect: () => modelScope }),
+      getWorkspaceFolder: uri => ({ uri }) },
+    commands: {
+      registerCommand: (name, run) => commands.set(name, run),
+      executeCommand: (name, arg) => {
+        const result = commands.get(name)?.(arg);
+        executed.push({ name, arg, result });
+        return result;
+      }
+    },
     window: {
       createOutputChannel: () => ({ info(message) { logs.push(message); }, show() { logs.push("已打开日志"); }, dispose() {} }),
       setStatusBarMessage: message => statuses.push(message),
@@ -62,9 +81,10 @@ async function runGenerate(root, { answer, initialText = '', secrets = { get: as
         warnings.push({ message, modal: options?.modal, action });
         return answer?.(action);
       },
-      showErrorMessage: async (message, action) => {
+      showErrorMessage: async (message, ...actions) => {
         errors.push(message);
-        return answer?.(action);
+        errorActions.push(actions);
+        return answer?.(...actions);
       },
       showInformationMessage: message => information.push(message),
       withProgress: (_options, run) => run({ report() {} }, {
@@ -75,16 +95,27 @@ async function runGenerate(root, { answer, initialText = '', secrets = { get: as
   const module = { exports: {} };
   runInNewContext(await fs.readFile(extensionFile, 'utf8'), {
     module, process, AbortController,
-    require: id => id === 'vscode' ? vscode : loadFromExtension(id),
+    require: id => {
+      if (id === 'vscode') return vscode;
+      if (id === './lib/core') return { ...loadFromExtension(id), ...coreOverrides };
+      return loadFromExtension(id);
+    },
     fetch: async (_url, options) => {
       authorization.push(options.headers.Authorization);
       requests.push(JSON.parse(JSON.parse(options.body).messages[1].content));
+      await onRequest?.(requests.length);
       return { ok: true, json: async () => ({ choices: [{ message: { content: 'fix: 测试说明' } }] }) };
     }
   }, { filename: extensionFile });
   module.exports.activate({ extension: { packageJSON: { version: "0.6.5" } }, extensionPath, subscriptions: [], secrets });
-  await commands.get(command)(multiRoot ? { rootUri: repo.rootUri } : undefined);
-  return { warnings, errors, information, requests, authorization, logs, statuses, text: repo.inputBox.value };
+  return { repo, repositories, vscode, commands, settings, executed, warnings, errors, errorActions, information,
+    requests, authorization, logs, statuses, get text() { return repo.inputBox.value; } };
+}
+
+async function runGenerate(root, options = {}) {
+  const host = await createHost(root, options);
+  await host.commands.get(options.command || 'autocommit.generate')(options.multiRoot ? host.repo : undefined);
+  return host;
 }
 
 test('多仓库示例测试只发送固定差异，日志可独立打开', async t => {
@@ -171,9 +202,9 @@ test('确认期间出现暂存项时保留用户的暂存范围', async t => {
   const root = await createRepository(t);
   await fs.writeFile(path.join(root, 'changed.txt'), 'manual_stage\n');
   await fs.writeFile(path.join(root, 'unstaged.txt'), 'keep_unstaged\n');
-  const result = await runGenerate(root, { answer: action => {
+  const result = await runGenerate(root, { answer: (action, log) => {
     if (action === stageAction) git(root, 'add', 'changed.txt');
-    return action;
+    return log || action;
   } });
   assert.match(result.errors[0], /Git 状态发生变化/);
   assert.ok(result.logs.includes('已打开日志'));
@@ -226,4 +257,166 @@ test('旧版仓库 Key 优先，损坏的项目记录不会回退到共享账号
   await saveCredential(secrets, ids, 'inherit');
   assert.deepEqual(await readCredential(secrets, ids), { scope: 'shared', value: 'shared-test' });
   assert.equal(data.has(legacy), false);
+});
+
+test('同仓库从读取到草稿确认只生成一次，其他仓库可同时生成', { timeout: 15000 }, async () => {
+  const first = path.join(extensionPath, 'tests', 'repo-a');
+  const second = path.join(extensionPath, 'tests', 'repo-b');
+  const reading = deferred();
+  const resume = deferred();
+  const confirming = deferred();
+  const keepDraft = deferred();
+  let firstRead = true;
+  const host = await createHost(first, {
+    initialText: '旧稿',
+    coreOverrides: { async readGitSnapshot(root) {
+      if (root === first && firstRead) {
+        firstRead = false;
+        reading.resolve();
+        await resume.promise;
+      }
+      return { root, files: ['changed.txt'], diff: '+staged', fingerprint: 'stable' };
+    } },
+    answer(action) {
+      if (action === '替换现有说明') { confirming.resolve(); return keepDraft.promise; }
+    }
+  });
+  const other = { rootUri: { fsPath: second, scheme: 'file' }, inputBox: { value: '' } };
+  host.repositories.push(other);
+  const generate = host.commands.get('autocommit.generate');
+  const active = generate(host.repo);
+  await reading.promise;
+  await generate(host.repo);
+  await generate(other);
+  assert.equal(other.inputBox.value, 'fix: 测试说明');
+  assert.equal(host.requests.length, 1);
+  resume.resolve();
+  await confirming.promise;
+  await generate(host.repo);
+  keepDraft.resolve(undefined);
+  await active;
+  assert.equal(host.statuses.filter(message => message.includes('已有生成任务')).length, 2);
+  assert.equal(host.requests.length, 2);
+  assert.equal(host.text, '旧稿');
+  assert.deepEqual(host.errors, []);
+});
+
+test('首次读取的进度包含仓库，可中止 Git 读取并立即再次生成', async t => {
+  const root = await createRepository(t);
+  await fs.writeFile(path.join(root, 'changed.txt'), 'staged\n');
+  git(root, 'add', 'changed.txt');
+  const { readGitSnapshot } = require('../lib/core');
+  let cancel, options, firstRead = true, disposed = 0;
+  const phases = [];
+  const host = await createHost(root, { initialText: '旧稿', coreOverrides: {
+    readGitSnapshot(directory, args) {
+      const result = readGitSnapshot(directory, args);
+      if (firstRead) {
+        firstRead = false;
+        assert.match(phases[0], /读取 Git 暂存/);
+        cancel();
+        assert.ok(args.signal.aborted);
+      }
+      return result;
+    }
+  } });
+  host.vscode.window.withProgress = (opts, run) => {
+    options = opts;
+    return run({ report: item => phases.push(item.message) }, {
+      onCancellationRequested(listener) { cancel = listener; return { dispose() { disposed++; } }; }
+    });
+  };
+  const generate = host.commands.get('autocommit.generate');
+  await generate();
+  assert.ok(options.cancellable && options.title.includes(path.basename(root)));
+  assert.match(host.information[0], /已取消/);
+  assert.deepEqual(host.errors, []);
+  assert.equal(host.requests.length, 0);
+  assert.equal(host.text, '旧稿');
+  assert.equal(disposed, 1);
+  host.repo.inputBox.value = '';
+  await generate();
+  assert.equal(host.requests.length, 1);
+  assert.equal(host.text, 'fix: 测试说明');
+});
+
+test('模型缺失时打开生效的项目文件或编辑器设置，配置文件未覆盖 Model 时使用编辑器来源', async t => {
+  const root = await createRepository(t);
+  const configPath = path.join(root, '.auto', 'model.json');
+  await fs.mkdir(path.dirname(configPath));
+  const cases = [
+    { config: { Model: '' }, model: 'default', action: '打开项目模型配置', command: 'vscode.open', file: configPath },
+    { config: {}, scope: { workspaceValue: '' }, action: '打开模型设置', command: 'workbench.action.openWorkspaceSettings' },
+    { config: {}, scope: { workspaceFolderValue: '' }, action: '打开模型设置', command: 'vscode.open', file: path.join(root, '.vscode', 'settings.json') },
+    { action: '打开模型设置', command: 'workbench.action.openSettings' }
+  ];
+  for (const item of cases) {
+    if (item.config) await fs.writeFile(configPath, JSON.stringify(item.config));
+    else await fs.unlink(configPath);
+    const host = await createHost(root, { modelScope: item.scope, answer: () => item.action,
+      coreOverrides: { readGitSnapshot: async () => ({ root, files: ['changed.txt'], diff: '+staged' }) } });
+    host.settings.model = item.model || '';
+    await host.commands.get('autocommit.generate')();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(host.errorActions, [[item.action, '查看日志']]);
+    assert.equal(host.executed[0].name, item.command);
+    if (item.file) assert.equal(host.executed[0].arg.fsPath, item.file);
+    else assert.equal(host.executed[0].arg, '@id:autocommit.model');
+    assert.equal(host.requests.length, 0);
+  }
+});
+
+test('快照变化后保留草稿，重新生成固定使用原仓库最新暂存内容', async t => {
+  const root = await createRepository(t);
+  const file = path.join(root, 'changed.txt');
+  await fs.writeFile(file, 'first_marker');
+  git(root, 'add', 'changed.txt');
+  const host = await createHost(root, { multiRoot: true, initialText: '审核中的草稿',
+    async onRequest(count) {
+      if (count === 1) { await fs.writeFile(file, 'second_marker'); git(root, 'add', 'changed.txt'); }
+    }
+  });
+  const chooseRecovery = deferred();
+  host.vscode.window.showErrorMessage = (message, ...actions) => {
+    assert.match(message, /暂存内容或分支发生变化/);
+    assert.deepEqual(actions, ['重新生成', '查看日志']);
+    return chooseRecovery.promise;
+  };
+  await host.commands.get('autocommit.generate')(host.repo);
+  assert.equal(host.text, '审核中的草稿');
+  assert.equal(host.requests.length, 1);
+  chooseRecovery.resolve('重新生成');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(host.executed[0].name, 'autocommit.generate');
+  assert.equal(host.executed[0].arg.rootUri, host.repo.rootUri);
+  await host.executed[0].result;
+  assert.equal(host.requests.length, 2);
+  assert.match(host.requests[1].stagedDiff, /second_marker/);
+  assert.doesNotMatch(host.requests[1].stagedDiff, /first_marker/);
+  assert.equal(host.text, '审核中的草稿');
+  assert.deepEqual(host.warnings.map(item => item.action), ['替换现有说明']);
+});
+
+test('替换确认期间暂存内容或草稿被修改，接受替换也保留最新草稿', async () => {
+  const root = path.join(extensionPath, 'tests', 'repo');
+  for (const change of ['index', 'draft']) {
+    let fingerprint = 'initial';
+    const host = await createHost(root, { initialText: '原稿', coreOverrides: {
+      readGitSnapshot: async () => ({ root, files: ['a.js'], diff: '+staged', fingerprint })
+    }, answer(action) {
+      if (action !== '替换现有说明') return;
+      if (change === 'index') fingerprint = 'restaged';
+      else host.repo.inputBox.value = '刚编辑的草稿';
+      return action;
+    } });
+    await host.commands.get('autocommit.generate')();
+    assert.equal(host.requests.length, 1);
+    if (change === 'index') {
+      assert.equal(host.text, '原稿');
+      assert.deepEqual(host.errorActions, [['重新生成', '查看日志']]);
+    } else {
+      assert.equal(host.text, '刚编辑的草稿');
+      assert.match(host.information[0], /已保留最新内容/);
+    }
+  }
 });

@@ -2,8 +2,12 @@ using System;
 using System.ComponentModel.Design;
 using System.Runtime.InteropServices;
 using System.Threading;
+using Microsoft.VisualStudio.Imaging.Interop;
 using Task = System.Threading.Tasks.Task;
 using Microsoft.VisualStudio.Shell;
+
+// The Tools menu can request the image resources before the package is loaded.
+[assembly: ProvideCodeBase]
 
 namespace AutoCommit.Vsix;
 
@@ -29,5 +33,10 @@ public sealed class AutoCommitPackage : AsyncPackage
 [Guid("28489e08-72de-4af4-9161-e20b8e721f41")]
 public sealed class CommitWindow : ToolWindowPane
 {
-    public CommitWindow() : base(null) { Caption = "AutoCommit"; Content = new CommitControl(); }
+    public CommitWindow() : base(null)
+    {
+        Caption = "AutoCommit";
+        BitmapImageMoniker = new ImageMoniker { Guid = new Guid("5e2eb813-5724-45db-ab04-7cc76137b773"), Id = 1 };
+        Content = new CommitControl();
+    }
 }

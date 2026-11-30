@@ -150,9 +150,17 @@ public sealed class CommitGenerator
     {
         if (!snapshot.HasChanges) return "";
         var diff = RenderDiff(snapshot);
-        if (IsPartial(snapshot)) return "仅显示部分预览。\n" + BatchPreview + diff;
-        return (long)SystemPrompt.Length + SerializeData(rules, diff).Length > budget
-            ? BatchPreview + diff : diff;
+        return PreviewNotice(snapshot, rules, budget, diff) + diff;
+    }
+
+    public static string PreviewNotice(ChangeSnapshot snapshot, string rules, int budget) =>
+        PreviewNotice(snapshot, rules, budget, null);
+
+    private static string PreviewNotice(ChangeSnapshot snapshot, string rules, int budget, string? diff)
+    {
+        if (!snapshot.HasChanges) return "";
+        if (IsPartial(snapshot)) return "仅显示部分预览。\n" + BatchPreview;
+        return (long)SystemPrompt.Length + SerializeData(rules, diff ?? RenderDiff(snapshot)).Length > budget ? BatchPreview : "";
     }
 
     private static bool IsPartial(ChangeSnapshot snapshot) => snapshot.DiffIsPartial ||
@@ -194,15 +202,24 @@ public sealed class CommitGenerator
             token, "测试模型连接").ConfigureAwait(false);
     }
 
+    public static bool IsValidBaseUrl(string address) =>
+        Uri.TryCreate(address, UriKind.Absolute, out var uri) && (uri.Scheme == "https" || uri.Scheme == "http")
+        && uri.Host.Length != 0 && uri.UserInfo.Length == 0 && uri.Query.Length == 0 && uri.Fragment.Length == 0;
+
+    public static string ValidateSettings(ModelSettings settings, bool forRequest)
+    {
+        if (!IsValidBaseUrl(settings.BaseUrl))
+            return "Base URL 必须为不含认证信息、查询参数和片段的 HTTP(S) 地址。";
+        if (string.IsNullOrWhiteSpace(settings.Model)) return "请填写模型名称。";
+        if (forRequest && !settings.AllowHttp && new Uri(settings.BaseUrl).Scheme == "http") return "使用 HTTP 时，请明确启用允许 HTTP。";
+        return "";
+    }
+
     private static Uri ResolveEndpoint(ModelSettings settings)
     {
-        if (string.IsNullOrWhiteSpace(settings.Model)) throw new InvalidOperationException("请填写模型名称。");
-        if (!Uri.TryCreate(settings.BaseUrl.TrimEnd('/') + "/", UriKind.Absolute, out var endpoint)
-            || (endpoint.Scheme != "https" && endpoint.Scheme != "http") || !string.IsNullOrEmpty(endpoint.UserInfo)
-            || !string.IsNullOrEmpty(endpoint.Query) || !string.IsNullOrEmpty(endpoint.Fragment))
-            throw new InvalidOperationException("Base URL 必须为不含认证信息、查询参数和片段的 HTTP(S) 地址。");
-        if (endpoint.Scheme == "http" && !settings.AllowHttp)
-            throw new InvalidOperationException("使用本机/内网 HTTP 时，请明确启用允许 HTTP。");
+        var error = ValidateSettings(settings, true);
+        if (error.Length != 0) throw new InvalidOperationException(error);
+        var endpoint = new Uri(settings.BaseUrl.TrimEnd('/') + "/");
         return new Uri(endpoint, "chat/completions");
     }
 

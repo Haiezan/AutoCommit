@@ -32,9 +32,28 @@ public static class ProjectConfiguration
 
     public static ModelSettings Load(string root)
     {
+        return ParseModel(ReadModelText(root));
+    }
+
+    public static string? TryReadModelText(string root)
+    {
+        try { return ReadModelText(root); }
+        catch (FileNotFoundException) { return null; }
+        catch (DirectoryNotFoundException) { return null; }
+    }
+
+    public static string ReadModelText(string root)
+    {
         var path = ModelPath(root);
-        if (new FileInfo(path).Length > 65536) throw new InvalidOperationException("模型配置超过 64KB。");
-        return JsonConvert.DeserializeObject<ModelSettings>(File.ReadAllText(path))
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        if (stream.Length > 65536) throw new InvalidOperationException("模型配置超过 64KB，请缩小文件后重读：" + path);
+        using var reader = new StreamReader(stream, Encoding.UTF8, true);
+        return reader.ReadToEnd();
+    }
+
+    public static ModelSettings ParseModel(string json)
+    {
+        return JsonConvert.DeserializeObject<ModelSettings>(json)
             ?? throw new InvalidOperationException(".auto/model.json 不是有效的模型配置。");
     }
 

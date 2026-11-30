@@ -1,8 +1,9 @@
 {
   "name": "autocommit",
   "displayName": "AutoCommit",
+  "icon": "resources/brand/autocommit.png",
   "description": "根据 Git 暂存变更和项目规范生成提交说明。",
-  "version": "1.0.4",
+  "version": "1.1.0",
   "publisher": "jasonjia",
   "author": "Jason Jia",
   "repository": {
@@ -10,6 +11,9 @@
     "url": "https://github.com/Haiezan/AutoCommit.git"
   },
   "license": "UNLICENSED",
+  "vsce": {
+    "baseImagesUrl": "https://raw.githubusercontent.com/Haiezan/AutoCommit/HEAD/src/AutoCommit.Vscode/"
+  },
   "engines": {
     "vscode": "^1.96.0"
   },
@@ -31,7 +35,11 @@
       },
       {
         "command": "autocommit.generate",
-        "title": "AutoCommit: 生成提交说明"
+        "title": "AutoCommit: 生成提交说明",
+        "icon": {
+          "light": "resources/brand/command-light.png",
+          "dark": "resources/brand/command-dark.png"
+        }
       },
       {
         "command": "autocommit.testConnection",

@@ -5,6 +5,31 @@ using Xunit;
 
 public class ProjectConfigurationTests
 {
+    [Theory]
+    [InlineData("https://example.test/v1", false, true)]
+    [InlineData("http://example.test/v1", false, false)]
+    [InlineData("http://example.test/v1", true, true)]
+    [InlineData("https://user@example.test/v1", true, false)]
+    [InlineData("https://example.test/v1?key=a", true, false)]
+    [InlineData("https://example.test/v1#fragment", true, false)]
+    public void RequestValidationUsesSameRulesAsSettings(string url, bool allowHttp, bool valid)
+    {
+        var settings = new ModelSettings { BaseUrl = url, Model = "example", AllowHttp = allowHttp };
+        Assert.Equal(valid, CommitGenerator.ValidateSettings(settings, true).Length == 0);
+        if (url.StartsWith("http://")) Assert.Empty(CommitGenerator.ValidateSettings(settings, false));
+    }
+
+    [Fact]
+    public void OversizedConfigurationIsRejectedBeforeParsing()
+    {
+        var root = Directory.CreateTempSubdirectory("AutoCommit-config-");
+        try {
+            Directory.CreateDirectory(ProjectConfiguration.Folder(root.FullName));
+            File.WriteAllBytes(ProjectConfiguration.ModelPath(root.FullName), new byte[65537]);
+            Assert.Throws<InvalidOperationException>(() => ProjectConfiguration.ReadModelText(root.FullName));
+        } finally { root.Delete(true); }
+    }
+
     [Fact]
     public void ReadingMissingProjectConfigurationKeepsDirectoryUnchanged()
     {

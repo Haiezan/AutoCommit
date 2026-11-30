@@ -17,10 +17,12 @@ internal sealed class RunLog
     private readonly Queue<string>? stages;
     private int omitted;
     internal RunLog(bool generation = false) { if (generation) stages = new Queue<string>(); }
+    internal string Id => id;
     internal DateTime Started { get; } = DateTime.Now;
     internal string Context { get; set; } = "";
     internal int Requests;
     internal GenerationResult? Response { get; set; }
+    internal bool StagedAll { get; set; }
     internal bool Applied { get; set; }
     internal TimeSpan Duration => elapsed.Elapsed;
     internal void Finish() => elapsed.Stop();
